@@ -61,6 +61,7 @@ def wasserstein_distortion(
     num_levels: int = 5,
     sqrt_grad_limit: float = 1e6,
     return_wd_map: tuple[int, int] | None = None,
+    skip_final_root: bool = False,
 ) -> Tensor:
     """Evaluates Wasserstein Distortion between two feature tensors.
 
@@ -83,9 +84,9 @@ def wasserstein_distortion(
         The exponent :math:`q` of the :math:`L_q` norm taken over channels. Must be
         positive and finite. See Notes.
     weight
-        Nonnegative scalar or vector of shape ``(channels,)``. If a vector, each element
-        is applied to the distortion in the corresponding feature channel. The distortion
-        is the mean of the weighted per-channel distortions.
+        Nonnegative scalar or vector of shape ``(channels,)``. Each element weights the
+        distortion in the corresponding feature channel before the sum over channels.
+        A scalar weight is applied uniformly to all channels.
     num_levels
         The number of multi-scale levels of the feature statistics to compute. Must be
         greater than or equal to the maximum of `log2_sigma` (not checked, to avoid a
@@ -104,6 +105,10 @@ def wasserstein_distortion(
         local contributions to its spatial norm, such that the spatial mean of each map
         approximately equals the corresponding distortion value. Averaging across the
         batch is left to the caller.
+    skip_final_root
+        If ``True``, omits the final :math:`q`-th root, returning the :math:`q`-th power
+        of the distortion instead. This is used internally to combine multiple feature
+        tensors. Defaults to ``False``.
 
     Returns
     -------
@@ -123,14 +128,13 @@ def wasserstein_distortion(
     distortion maps), and :math:`w_c` the channel weight. With :math:`p` = `norm_spatial`
     and :math:`q` = `norm_channels`, the distortion of each example is
 
-    .. math:: \\operatorname{mean}_c \\, w_c \\left( \\operatorname{mean}_x \\, d_c(x)^p
-       \\right)^{q/p},
+    .. math:: \\left( \\sum_c \\, w_c \\left( \\operatorname{mean}_x \\, d_c(x)^p
+       \\right)^{q/p} \\right)^{1/q},
 
-    i.e., the :math:`q`-th power of a weighted, mean-normalized composite
-    :math:`L_q`/:math:`L_p` norm. Taking the power rather than the norm itself means the
-    defaults :math:`p = q = 2` yield the weighted mean of the squared distances. For
-    non-integer `log2_sigma`, :math:`d_c(x)^p` is linearly interpolated between adjacent
-    multi-scale levels.
+    i.e., a weighted, mean-normalized composite :math:`L_q`/:math:`L_p` norm. If
+    `skip_final_root` is set, the final :math:`q`-th root is omitted and the value is the
+    :math:`q`-th power of the norm. For non-integer `log2_sigma`, :math:`d_c(x)^p` is
+    linearly interpolated between adjacent multi-scale levels.
 
     .. [1] J. Ballé, L. Versari, E. Dupont, H. Kim, M. Bauer: "Good, Cheap,
        and Fast: Overfitted Image Compression with Wasserstein Distortion," 2025 IEEE/CVF
@@ -199,7 +203,10 @@ def wasserstein_distortion(
     if return_wd_map is None:
         channel_dist = sum(torch.mean(d, dim=(2, 3)) for d in level_dists)
         channel_dist = helpers.safe_pow(channel_dist, exponent, sqrt_grad_limit)  # pyright: ignore[reportArgumentType]
-        return torch.mean(weight * channel_dist, dim=1)
+        dist = torch.sum(weight * channel_dist, dim=1)
+        if not skip_final_root:
+            dist = helpers.safe_pow(dist, 1 / norm_channels, sqrt_grad_limit)
+        return dist
     channel_map = sum(
         F.interpolate(d, size=return_wd_map, mode="bilinear", antialias=True)
         for d in level_dists
@@ -214,7 +221,18 @@ def wasserstein_distortion(
         weight = weight * helpers.safe_pow(
             channel_dist.clamp(min=floor), exponent - 1, sqrt_grad_limit
         )
-    return torch.mean(weight[..., None, None] * channel_map, dim=1)
+    dist = torch.sum(weight[..., None, None] * channel_map, dim=1)
+    if not skip_final_root:
+        # Scale the map so that its mean is the q-th root of the summed value.
+        total = torch.mean(dist, dim=(1, 2))
+        floor = math.sqrt(torch.finfo(total.dtype).tiny)
+        dist = (
+            helpers.safe_pow(
+                total.clamp(min=floor), 1 / norm_channels - 1, sqrt_grad_limit
+            )[..., None, None]
+            * dist
+        )
+    return dist
 
 
 def multi_wasserstein_distortion(
@@ -228,6 +246,7 @@ def multi_wasserstein_distortion(
     num_levels: int = 5,
     sqrt_grad_limit: float = 1e6,
     return_wd_map: tuple[int, int] | None = None,
+    skip_final_root: bool = False,
 ) -> Tensor:
     """Evaluates Wasserstein Distortion between multiple feature tensors of two images.
 
@@ -257,11 +276,10 @@ def multi_wasserstein_distortion(
         `wasserstein_distortion`).
     norm_channels
         The exponent of the :math:`L_p` norm taken over channels (see
-        `wasserstein_distortion`). The resulting distortion values are summed across
-        feature tensors.
+        `wasserstein_distortion`). The per-tensor distortions are combined into a
+        composite norm across feature tensors.
     weights
-        One weight per feature tensor, used to form the weighted sum of the distortion
-        values across feature tensors. Each weight can be a scalar, or a vector of shape
+        One weight per feature tensor. Each weight can be a scalar, or a vector of shape
         ``(channels,)`` which weights each channel of the corresponding feature tensor
         separately (see `wasserstein_distortion`). Scalars and vectors can be mixed. If
         ``None``, all weights are 1.
@@ -281,6 +299,9 @@ def multi_wasserstein_distortion(
         largest feature tensor, or of `log2_sigma`. The spatial mean of each map
         approximately equals the corresponding distortion value. Averaging across the
         batch is left to the caller.
+    skip_final_root
+        If ``True``, omits the final :math:`q`-th root, returning the :math:`q`-th power
+        of the distortion instead. Defaults to ``False``.
 
     Returns
     -------
@@ -347,7 +368,21 @@ def multi_wasserstein_distortion(
             num_levels=num_levels,
             sqrt_grad_limit=sqrt_grad_limit,
             return_wd_map=return_wd_map,
+            skip_final_root=True,
         )
+    if not skip_final_root:
+        if return_wd_map is None:
+            dist = helpers.safe_pow(dist, 1 / norm_channels, sqrt_grad_limit)
+        else:
+            # Scale the map so that its mean is the q-th root of the summed value.
+            total = torch.mean(dist, dim=(1, 2))
+            floor = math.sqrt(torch.finfo(total.dtype).tiny)
+            dist = (
+                helpers.safe_pow(
+                    total.clamp(min=floor), 1 / norm_channels - 1, sqrt_grad_limit
+                )[..., None, None]
+                * dist
+            )
     return dist
 
 
@@ -397,10 +432,9 @@ class WassersteinDistortion(nn.Module):
             The exponent of the :math:`L_p` norm taken over channels (see
             `wasserstein_distortion`).
         weights
-            One weight per feature tensor returned by `features`, used to form the
-            weighted sum of the distortion values across feature tensors. Each weight
-            can be a scalar, or a vector with one element per channel of the
-            corresponding feature tensor. If ``None``, all weights are 1.
+            One weight per feature tensor returned by `features`. Each weight can be a
+            scalar, or a vector with one element per channel of the corresponding feature
+            tensor. If ``None``, all weights are 1.
         num_levels
             The number of multi-scale levels of the feature statistics to compute. Must
             be greater than or equal to the maximum of the `log2_sigma` passed to
@@ -428,6 +462,7 @@ class WassersteinDistortion(nn.Module):
         log2_sigma: Tensor,
         *,
         return_wd_map: tuple[int, int] | None = None,
+        skip_final_root: bool = False,
     ) -> Tensor:
         """Computes the distortion.
 
@@ -450,6 +485,9 @@ class WassersteinDistortion(nn.Module):
             `multi_wasserstein_distortion`). A natural choice is the shape of the images.
             The spatial mean of each map approximately equals the corresponding distortion
             value. Averaging across the batch is left to the caller.
+        skip_final_root
+            If ``True``, omits the final :math:`q`-th root, returning the :math:`q`-th
+            power of the distortion instead. Defaults to ``False``.
 
         Returns
         -------
@@ -478,6 +516,7 @@ class WassersteinDistortion(nn.Module):
             num_levels=self.num_levels,
             sqrt_grad_limit=self.sqrt_grad_limit,
             return_wd_map=return_wd_map,
+            skip_final_root=skip_final_root,
         )
 
 
@@ -554,4 +593,77 @@ class VGG16WassersteinDistortion(WassersteinDistortion):
             weights=[image_weight] + [1.0] * num_vgg_features,
             num_levels=num_levels,
             sqrt_grad_limit=sqrt_grad_limit,
+        )
+
+    @override
+    def forward(
+        self,
+        image_a: Tensor,
+        image_b: Tensor,
+        log2_sigma: Tensor,
+        *,
+        return_wd_map: tuple[int, int] | None = None,
+        skip_final_root: bool = True,
+    ) -> Tensor:
+        """Computes the distortion.
+
+        Parameters
+        ----------
+        image_a
+            First image to be compared, in the format expected by the feature extractor.
+        image_b
+            Second image to be compared, in the format expected by the feature extractor.
+        log2_sigma
+            Tensor of shape ``(batch, 1, height, width)``. The base two logarithm of the
+            sigma map, which indicates the amount of summarization in each location, in
+            units of pixels of the images. It must have the same height and width as
+            the images.
+        return_wd_map
+            If ``None``, returns one distortion value per example, of shape ``(batch,)``.
+            If a spatial shape ``(height, width)``, returns distortion maps of shape
+            ``(batch, height, width)`` instead, which aggregate the distortion in the same
+            way as the distortion values, but not across space (see
+            `multi_wasserstein_distortion`). A natural choice is the shape of the images.
+            The spatial mean of each map approximately equals the corresponding distortion
+            value. Averaging across the batch is left to the caller.
+        skip_final_root
+            If ``True`` (the default), omits the final :math:`q`-th root. This reproduces
+            the VGG-16 distortion defined in [1]_. If ``False``, returns the composite
+            norm.
+
+        Returns
+        -------
+        Tensor
+            Distortion values of shape ``(batch,)``, or distortion maps of shape
+            ``(batch, height, width)`` (if `return_wd_map` is a shape).
+        """
+        if image_a.shape != image_b.shape:
+            raise ValueError(
+                f"Images must have the same shape, but received {image_a.shape} and "
+                f"{image_b.shape}."
+            )
+        if image_a.shape[-2:] != log2_sigma.shape[-2:]:
+            raise ValueError(
+                f"`log2_sigma` must have the same height and width as the images, but "
+                f"received {tuple(log2_sigma.shape[-2:])} and "
+                f"{tuple(image_a.shape[-2:])}, respectively."
+            )
+        features_a = self.features(image_a)
+        features_b = self.features(image_b)
+        assert self.weights is not None
+        # Normalize each feature tensor by its number of channels, so that the weighted
+        # sum over channels reproduces the mean over channels used in the VGG-16
+        # distortion.
+        weights = [w / fa.shape[-3] for w, fa in zip(self.weights, features_a)]
+        return multi_wasserstein_distortion(
+            features_a,
+            features_b,
+            log2_sigma,
+            norm_spatial=self.norm_spatial,
+            norm_channels=self.norm_channels,
+            weights=weights,
+            num_levels=self.num_levels,
+            sqrt_grad_limit=self.sqrt_grad_limit,
+            return_wd_map=return_wd_map,
+            skip_final_root=skip_final_root,
         )

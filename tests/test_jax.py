@@ -195,15 +195,17 @@ def test_wasserstein_distortion_behavior():
         )
 
 
-def test_wasserstein_distortion_sigma_zero_is_mse():
-    """Verifies that with zero sigma, the distortion reduces to mean squared error."""
+def test_wasserstein_distortion_sigma_zero_is_rms():
+    """Verifies that with zero sigma, the distortion reduces to an RMS distance."""
     key_a, key_b = jax.random.split(jax.random.key(0))
     features_a = jax.random.normal(key_a, (4, 16, 16))
     features_b = jax.random.normal(key_b, (4, 16, 16))
     log2_sigma = jnp.zeros((16, 16))
 
     result = wasserstein.wasserstein_distortion(features_a, features_b, log2_sigma)
-    assert jnp.allclose(result, jnp.mean(jnp.square(features_a - features_b)))
+    squared_error = jnp.square(features_a - features_b)
+    expected = jnp.sqrt(jnp.sum(jnp.mean(squared_error, axis=(-2, -1))))
+    assert jnp.allclose(result, expected)
 
 
 NORMS = [(2.0, 2.0), (1.0, 1.0), (1.0, 2.0), (2.0, 1.0), (3.0, 1.5)]
@@ -227,8 +229,51 @@ def test_wasserstein_distortion_sigma_zero_composite_norm(norm_spatial, norm_cha
     )
     diff = jnp.abs(features_a - features_b)
     spatial = jnp.mean(diff**norm_spatial, axis=(-2, -1)) ** (1 / norm_spatial)
-    expected = jnp.mean(weight * spatial**norm_channels)
+    expected = jnp.sum(weight * spatial**norm_channels) ** (1 / norm_channels)
     assert jnp.allclose(result, expected, rtol=1e-5)
+
+
+@pytest.mark.parametrize("norm_spatial, norm_channels", NORMS)
+def test_wasserstein_distortion_skip_final_root(norm_spatial, norm_channels):
+    """Verifies that skip_final_root returns the q-th power of the distortion.
+
+    Checks
+    ------
+    - The scalar with skip_final_root is the q-th power of the scalar without it.
+    - The mean of the map with skip_final_root is the un-rooted scalar.
+    - The un-rooted map is the rooted map scaled by the (q - 1)-th power of the scalar.
+    """
+    key_a, key_b, key_s = jax.random.split(jax.random.key(0), 3)
+    features_a = jax.random.normal(key_a, (4, 16, 16))
+    features_b = jax.random.normal(key_b, (4, 16, 16))
+    log2_sigma = 4 * jax.random.uniform(key_s, (16, 16))
+    kwargs = dict(
+        weight=jnp.array([1.0, 3.0, 0.5, 2.0]),
+        norm_spatial=norm_spatial,
+        norm_channels=norm_channels,
+    )
+
+    dist = wasserstein.wasserstein_distortion(
+        features_a, features_b, log2_sigma, **kwargs
+    )
+    unrooted = wasserstein.wasserstein_distortion(
+        features_a, features_b, log2_sigma, skip_final_root=True, **kwargs
+    )
+    assert jnp.allclose(unrooted, dist**norm_channels, rtol=1e-5)
+
+    wd_map = wasserstein.wasserstein_distortion(
+        features_a, features_b, log2_sigma, return_wd_map=(16, 16), **kwargs
+    )
+    unrooted_map = wasserstein.wasserstein_distortion(
+        features_a,
+        features_b,
+        log2_sigma,
+        return_wd_map=(16, 16),
+        skip_final_root=True,
+        **kwargs,
+    )
+    assert jnp.allclose(jnp.mean(unrooted_map), unrooted, rtol=1e-3)
+    assert jnp.allclose(unrooted_map, dist ** (norm_channels - 1) * wd_map, rtol=1e-3)
 
 
 @pytest.mark.parametrize("norm_spatial, norm_channels", NORMS)
@@ -372,7 +417,7 @@ def test_multi_wasserstein_distortion_weights():
 
     Checks
     ------
-    - The result equals the weighted sum of the per-array distortions.
+    - The result equals the weighted composite norm of the per-array distortions.
     - Unit weights give the same result as no weights.
     - The function raises an error if the number of weights is wrong.
     """
@@ -389,7 +434,8 @@ def test_multi_wasserstein_distortion_weights():
     result = wasserstein.multi_wasserstein_distortion(
         features_a, features_b, log2_sigma, weights=[0.5, 3.0]
     )
-    assert jnp.allclose(result, 0.5 * parts[0] + 3.0 * parts[1])
+    expected = jnp.sqrt(0.5 * parts[0] ** 2 + 3.0 * parts[1] ** 2)
+    assert jnp.allclose(result, expected)
 
     unweighted = wasserstein.multi_wasserstein_distortion(
         features_a, features_b, log2_sigma
@@ -410,8 +456,8 @@ def test_wasserstein_distortion_channel_weight():
 
     Checks
     ------
-    - A vector weight gives the weighted mean of the per-channel distortions.
-    - A scalar weight scales the distortion.
+    - A vector weight gives the composite norm of the per-channel distortions.
+    - A scalar weight scales the distortion by its q-th root.
     - The function raises an error if the weight has the wrong shape.
     """
     key_a, key_b, key_s = jax.random.split(jax.random.key(0), 3)
@@ -419,24 +465,26 @@ def test_wasserstein_distortion_channel_weight():
     features_b = jax.random.uniform(key_b, (3, 32, 32))
     log2_sigma = 2 * jax.random.uniform(key_s, (32, 32))
 
-    channels = [
-        wasserstein.wasserstein_distortion(
-            features_a[c : c + 1], features_b[c : c + 1], log2_sigma
-        )
-        for c in range(3)
-    ]
+    channels = jnp.stack(
+        [
+            wasserstein.wasserstein_distortion(
+                features_a[c : c + 1], features_b[c : c + 1], log2_sigma
+            )
+            for c in range(3)
+        ]
+    )
     weight = jnp.array([0.5, 2.0, 4.0])
     result = wasserstein.wasserstein_distortion(
         features_a, features_b, log2_sigma, weight=weight
     )
-    assert jnp.allclose(result, jnp.mean(weight * jnp.stack(channels)))
+    assert jnp.allclose(result, jnp.sum(weight * channels**2) ** 0.5)
 
     unweighted = wasserstein.wasserstein_distortion(features_a, features_b, log2_sigma)
-    assert jnp.allclose(unweighted, jnp.mean(jnp.stack(channels)))
+    assert jnp.allclose(unweighted, jnp.sqrt(jnp.sum(channels**2)))
     result = wasserstein.wasserstein_distortion(
         features_a, features_b, log2_sigma, weight=3.0
     )
-    assert jnp.allclose(result, 3.0 * unweighted)
+    assert jnp.allclose(result, jnp.sqrt(3.0) * unweighted)
 
     for bad_weight in (jnp.ones(2), jnp.ones((3, 1))):
         with pytest.raises(ValueError):
@@ -463,12 +511,49 @@ def test_multi_wasserstein_distortion_mixed_weights():
     result = wasserstein.multi_wasserstein_distortion(
         features_a, features_b, log2_sigma, weights=[vector, 3.0]
     )
-    assert jnp.allclose(result, part_0 + 3.0 * part_1)
+    expected = jnp.sqrt(part_0**2 + 3.0 * part_1**2)
+    assert jnp.allclose(result, expected)
 
     with pytest.raises(ValueError):
         _ = wasserstein.multi_wasserstein_distortion(
             features_a, features_b, log2_sigma, weights=[1.0, vector]
         )
+
+
+def test_multi_wasserstein_distortion_skip_final_root():
+    """Verifies that multi_wasserstein_distortion() can skip the final root."""
+    keys = jax.random.split(jax.random.key(0), 5)
+    shapes = [(3, 32, 32), (2, 16, 16)]
+    features_a = [jax.random.uniform(k, s) for k, s in zip(keys[:2], shapes)]
+    features_b = [jax.random.uniform(k, s) for k, s in zip(keys[2:4], shapes)]
+    log2_sigma = 2 * jax.random.uniform(keys[4], (32, 32))
+    weights = [0.5, 3.0]
+
+    dist = wasserstein.multi_wasserstein_distortion(
+        features_a, features_b, log2_sigma, weights=weights
+    )
+    unrooted = wasserstein.multi_wasserstein_distortion(
+        features_a, features_b, log2_sigma, weights=weights, skip_final_root=True
+    )
+    assert jnp.allclose(unrooted, dist**2)
+
+    wd_map = wasserstein.multi_wasserstein_distortion(
+        features_a,
+        features_b,
+        log2_sigma,
+        weights=weights,
+        return_wd_map=(32, 32),
+    )
+    unrooted_map = wasserstein.multi_wasserstein_distortion(
+        features_a,
+        features_b,
+        log2_sigma,
+        weights=weights,
+        return_wd_map=(32, 32),
+        skip_final_root=True,
+    )
+    assert jnp.allclose(jnp.mean(unrooted_map), unrooted, rtol=1e-3)
+    assert jnp.allclose(unrooted_map, dist * wd_map, rtol=1e-3)
 
 
 def test_compute_multiscale_stats_non_constant():
@@ -731,7 +816,7 @@ def test_vgg16_wasserstein_distortion_image_weight():
     pixel_dist = wasserstein.multi_wasserstein_distortion(
         [image_a], [image_b], log2_sigma
     )
-    assert jnp.allclose(weighted, base + 2.0 * pixel_dist, rtol=1e-5)
+    assert jnp.allclose(weighted, base + 2.0 * pixel_dist**2 / 3.0, rtol=1e-5)
 
 
 def test_discrete_wasserstein_distortion_behavior():
@@ -807,7 +892,8 @@ def test_wasserstein_distortion_wd_map(size):
     - The map has the requested shape.
     - Its mean approximately equals the scalar distortion.
     - It is zero for identical features.
-    - With zero sigma, it is the per-pixel squared error, averaged over channels.
+    - With zero sigma, it is the per-pixel squared error summed over channels, scaled so
+      that its mean is the distortion.
     - The function raises an error if `return_wd_map` is not a spatial shape.
     """
     key_a, key_b, key_s = jax.random.split(jax.random.key(0), 3)
@@ -834,7 +920,11 @@ def test_wasserstein_distortion_wd_map(size):
     wd_map = wasserstein.wasserstein_distortion(
         features_a, features_b, jnp.zeros(size), return_wd_map=size
     )
-    assert jnp.allclose(wd_map, jnp.mean(jnp.square(features_a - features_b), axis=0))
+    squared_error = jnp.square(features_a - features_b)
+    expected = jnp.sum(squared_error, axis=0) / jnp.sqrt(
+        jnp.sum(jnp.mean(squared_error, axis=(-2, -1)))
+    )
+    assert jnp.allclose(wd_map, expected)
 
     with pytest.raises(ValueError):
         wasserstein.wasserstein_distortion(

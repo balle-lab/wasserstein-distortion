@@ -76,6 +76,7 @@ def wasserstein_distortion(
     num_levels: int = 5,
     sqrt_grad_limit: float = 1e6,
     return_wd_map: tuple[int, int] | None = None,
+    skip_final_root: bool = False,
     return_intermediates: Literal[False] = False,
 ) -> Array: ...
 
@@ -92,6 +93,7 @@ def wasserstein_distortion(
     num_levels: int = 5,
     sqrt_grad_limit: float = 1e6,
     return_wd_map: tuple[int, int] | None = None,
+    skip_final_root: bool = False,
     return_intermediates: Literal[True],
 ) -> tuple[Array, dict[str, Any]]: ...
 
@@ -107,6 +109,7 @@ def wasserstein_distortion(
     num_levels: int = 5,
     sqrt_grad_limit: float = 1e6,
     return_wd_map: tuple[int, int] | None = None,
+    skip_final_root: bool = False,
     return_intermediates: bool = False,
 ) -> Array | tuple[Array, dict[str, Any]]:
     """Evaluates Wasserstein Distortion between two feature arrays.
@@ -130,9 +133,9 @@ def wasserstein_distortion(
         The exponent :math:`q` of the :math:`L_q` norm taken over channels. Must be
         positive and finite. See Notes.
     weight
-        Nonnegative scalar or vector of shape ``(channels,)``. If a vector, each element
-        is applied to the distortion in the corresponding feature channel. The distortion
-        is the mean of the weighted per-channel distortions.
+        Nonnegative scalar or vector of shape ``(channels,)``. Each element weights the
+        distortion in the corresponding feature channel before the sum over channels.
+        A scalar weight is applied uniformly to all channels.
     num_levels
         The number of multi-scale levels of the feature statistics to compute. Must be
         greater than or equal to the maximum of `log2_sigma`.
@@ -148,6 +151,10 @@ def wasserstein_distortion(
         resized to this shape before being summed. Each channel contributes to the map in
         proportion to the local contributions to its spatial norm, such that the mean of
         the map is approximately equal to the scalar value.
+    skip_final_root
+        If ``True``, omits the final :math:`q`-th root, returning the :math:`q`-th power
+        of the distortion instead. This is used internally to combine multiple feature
+        arrays. Defaults to ``False``.
     return_intermediates
         If ``True``, returns intermediate computations in a dictionary, besides the
         distortion value.
@@ -171,14 +178,13 @@ def wasserstein_distortion(
     distortion maps), and :math:`w_c` the channel weight. With :math:`p` = `norm_spatial`
     and :math:`q` = `norm_channels`, the distortion is
 
-    .. math:: \\operatorname{mean}_c \\, w_c \\left( \\operatorname{mean}_x \\, d_c(x)^p
-       \\right)^{q/p},
+    .. math:: \\left( \\sum_c \\, w_c \\left( \\operatorname{mean}_x \\, d_c(x)^p
+       \\right)^{q/p} \\right)^{1/q},
 
-    i.e., the :math:`q`-th power of a weighted, mean-normalized composite
-    :math:`L_q`/:math:`L_p` norm. Taking the power rather than the norm itself means the
-    defaults :math:`p = q = 2` yield the weighted mean of the squared distances. For
-    non-integer `log2_sigma`, :math:`d_c(x)^p` is linearly interpolated between adjacent
-    multi-scale levels.
+    i.e., a weighted, mean-normalized composite :math:`L_q`/:math:`L_p` norm. If
+    `skip_final_root` is set, the final :math:`q`-th root is omitted and the value is the
+    :math:`q`-th power of the norm. For non-integer `log2_sigma`, :math:`d_c(x)^p` is
+    linearly interpolated between adjacent multi-scale levels.
 
     .. [1] J. Ballé, L. Versari, E. Dupont, H. Kim, M. Bauer: "Good, Cheap,
        and Fast: Overfitted Image Compression with Wasserstein Distortion," 2025 IEEE/CVF
@@ -260,7 +266,9 @@ def wasserstein_distortion(
         channel_dist = sum(jnp.mean(d, axis=(-2, -1)) for d in level_dists)
         channel_dist = helpers.safe_pow(channel_dist, exponent, sqrt_grad_limit)  # pyright: ignore[reportArgumentType]
         intermediates["channel_dist"] = channel_dist
-        dist = jnp.mean(weight * channel_dist)
+        dist = jnp.sum(weight * channel_dist)
+        if not skip_final_root:
+            dist = helpers.safe_pow(dist, 1 / norm_channels, sqrt_grad_limit)
     else:
         shape = (features_a.shape[-3], *return_wd_map)
         channel_map = sum(
@@ -276,7 +284,19 @@ def wasserstein_distortion(
             weight = weight * helpers.safe_pow(
                 jnp.maximum(channel_dist, floor), exponent - 1, sqrt_grad_limit
             )
-        dist = jnp.mean(weight[..., None, None] * channel_map, axis=0)
+        dist = jnp.sum(weight[..., None, None] * channel_map, axis=0)
+        if not skip_final_root:
+            # Scale the map so that its mean is the q-th root of the summed value.
+            total = jnp.mean(dist)
+            floor = jnp.sqrt(jnp.finfo(total.dtype).tiny)
+            dist = (
+                helpers.safe_pow(
+                    jnp.maximum(total, floor),
+                    1 / norm_channels - 1,
+                    sqrt_grad_limit,
+                )
+                * dist
+            )
 
     if return_intermediates:
         return dist, intermediates
@@ -295,6 +315,7 @@ def multi_wasserstein_distortion(
     num_levels: int = 5,
     sqrt_grad_limit: float = 1e6,
     return_wd_map: tuple[int, int] | None = None,
+    skip_final_root: bool = False,
     return_intermediates: Literal[False] = False,
 ) -> Array: ...
 
@@ -311,6 +332,7 @@ def multi_wasserstein_distortion(
     num_levels: int = 5,
     sqrt_grad_limit: float = 1e6,
     return_wd_map: tuple[int, int] | None = None,
+    skip_final_root: bool = False,
     return_intermediates: Literal[True],
 ) -> tuple[Array, dict[str, Any]]: ...
 
@@ -326,6 +348,7 @@ def multi_wasserstein_distortion(
     num_levels: int = 5,
     sqrt_grad_limit: float = 1e6,
     return_wd_map: tuple[int, int] | None = None,
+    skip_final_root: bool = False,
     return_intermediates: bool = False,
 ) -> Array | tuple[Array, dict[str, Any]]:
     """Evaluates Wasserstein Distortion between multiple feature arrays of two images.
@@ -355,11 +378,10 @@ def multi_wasserstein_distortion(
         `wasserstein_distortion`).
     norm_channels
         The exponent of the :math:`L_p` norm taken over channels (see
-        `wasserstein_distortion`). The resulting distortion values are summed across
-        feature arrays.
+        `wasserstein_distortion`). The per-array distortions are combined into a
+        composite norm across feature arrays.
     weights
-        One weight per feature array, used to form the weighted sum of the distortion
-        values across feature arrays. Each weight can be a scalar, or a vector of shape
+        One weight per feature array. Each weight can be a scalar, or a vector of shape
         ``(channels,)`` which weights each channel of the corresponding feature array
         separately (see `wasserstein_distortion`). Scalars and vectors can be mixed. If
         ``None``, all weights are 1.
@@ -377,6 +399,9 @@ def multi_wasserstein_distortion(
         as the scalar value, but not across space (see `wasserstein_distortion`). A
         natural choice is the shape of the largest feature array, or of `log2_sigma`. The
         mean of the map is approximately equal to the scalar value.
+    skip_final_root
+        If ``True``, omits the final :math:`q`-th root, returning the :math:`q`-th power
+        of the distortion instead. Defaults to ``False``.
     return_intermediates
         If ``True``, returns intermediate computations in a dictionary, besides the
         distortion value.
@@ -455,11 +480,28 @@ def multi_wasserstein_distortion(
             num_levels=num_levels,
             sqrt_grad_limit=sqrt_grad_limit,
             return_wd_map=return_wd_map,
+            skip_final_root=True,
             return_intermediates=True,
         )
         dist += f_dist
         for k, i in f_ints.items():
             intermediates[k].append(i)
+
+    if not skip_final_root:
+        if return_wd_map is None:
+            dist = helpers.safe_pow(dist, 1 / norm_channels, sqrt_grad_limit)
+        else:
+            # Scale the map so that its mean is the q-th root of the summed value.
+            total = jnp.mean(dist)
+            floor = jnp.sqrt(jnp.finfo(total.dtype).tiny)
+            dist = (
+                helpers.safe_pow(
+                    jnp.maximum(total, floor),
+                    1 / norm_channels - 1,
+                    sqrt_grad_limit,
+                )
+                * dist
+            )
 
     if return_intermediates:
         return dist, intermediates
@@ -478,6 +520,7 @@ def vgg16_wasserstein_distortion(
     num_levels: int = 5,
     sqrt_grad_limit: float = 1e6,
     return_wd_map: tuple[int, int] | None = None,
+    skip_final_root: bool = True,
 ) -> Array:
     """Evaluates VGG-16 Wasserstein Distortion between two images.
 
@@ -523,6 +566,9 @@ def vgg16_wasserstein_distortion(
         distortion in the same way as the scalar value, but not across space (see
         `multi_wasserstein_distortion`). A natural choice is the shape of the images. The
         mean of the map is approximately equal to the scalar value.
+    skip_final_root
+        If ``True`` (the default), omits the final :math:`q`-th root. This reproduces the
+        VGG-16 distortion defined in [1]_. If ``False``, returns the composite norm.
 
     Returns
     -------
@@ -555,16 +601,22 @@ def vgg16_wasserstein_distortion(
         image_b, num_scales=num_scales
     )
 
+    # Normalize each feature array by its number of channels, so that the weighted sum
+    # over channels reproduces the mean over channels used in the VGG-16 distortion.
+    weights = [image_weight / features_a[0].shape[-3]] + [
+        1.0 / fa.shape[-3] for fa in features_a[1:]
+    ]
     return multi_wasserstein_distortion(
         features_a,
         features_b,
         log2_sigma,
         norm_spatial=norm_spatial,
         norm_channels=norm_channels,
-        weights=[image_weight] + [1.0] * (len(features_a) - 1),
+        weights=weights,
         num_levels=num_levels,
         sqrt_grad_limit=sqrt_grad_limit,
         return_wd_map=return_wd_map,
+        skip_final_root=skip_final_root,
         return_intermediates=False,
     )
 

@@ -210,17 +210,17 @@ def test_wasserstein_distortion_behavior():
         )
 
 
-def test_wasserstein_distortion_sigma_zero_is_mse():
-    """Verifies that with zero sigma, the distortion reduces to mean squared error."""
+def test_wasserstein_distortion_sigma_zero_is_rms():
+    """Verifies that with zero sigma, the distortion reduces to an RMS distance."""
     generator = torch.Generator().manual_seed(0)
     features_a = torch.randn(2, 4, 16, 16, generator=generator, dtype=torch.float64)
     features_b = torch.randn(2, 4, 16, 16, generator=generator, dtype=torch.float64)
     log2_sigma = torch.zeros(2, 1, 16, 16, dtype=torch.float64)
 
     result = wasserstein.wasserstein_distortion(features_a, features_b, log2_sigma)
-    torch.testing.assert_close(
-        result, torch.mean(torch.square(features_a - features_b), dim=(1, 2, 3))
-    )
+    squared_error = torch.square(features_a - features_b)
+    expected = torch.sqrt(torch.sum(torch.mean(squared_error, dim=(2, 3)), dim=1))
+    torch.testing.assert_close(result, expected)
 
 
 NORMS = [(2.0, 2.0), (1.0, 1.0), (1.0, 2.0), (2.0, 1.0), (3.0, 1.5)]
@@ -244,8 +244,58 @@ def test_wasserstein_distortion_sigma_zero_composite_norm(norm_spatial, norm_cha
     )
     diff = torch.abs(features_a - features_b)
     spatial = torch.mean(diff**norm_spatial, dim=(2, 3)) ** (1 / norm_spatial)
-    expected = torch.mean(weight * spatial**norm_channels, dim=1)
+    expected = torch.sum(weight * spatial**norm_channels, dim=1) ** (1 / norm_channels)
     torch.testing.assert_close(result, expected)
+
+
+@pytest.mark.parametrize("norm_spatial, norm_channels", NORMS)
+def test_wasserstein_distortion_skip_final_root(norm_spatial, norm_channels):
+    """Verifies that skip_final_root returns the q-th power of the distortion.
+
+    Checks
+    ------
+    - The scalar with skip_final_root is the q-th power of the scalar without it.
+    - The mean of the map with skip_final_root is the un-rooted scalar.
+    - The un-rooted map is the rooted map scaled by the (q - 1)-th power of the scalar.
+    """
+    generator = torch.Generator().manual_seed(0)
+    features_a = torch.randn(2, 4, 16, 16, generator=generator, dtype=torch.float64)
+    features_b = torch.randn(2, 4, 16, 16, generator=generator, dtype=torch.float64)
+    log2_sigma = 4 * torch.rand(2, 1, 16, 16, generator=generator, dtype=torch.float64)
+    kwargs = dict(
+        weight=torch.tensor([1.0, 3.0, 0.5, 2.0], dtype=torch.float64),
+        norm_spatial=norm_spatial,
+        norm_channels=norm_channels,
+    )
+
+    dist = wasserstein.wasserstein_distortion(
+        features_a, features_b, log2_sigma, **kwargs
+    )
+    unrooted = wasserstein.wasserstein_distortion(
+        features_a, features_b, log2_sigma, skip_final_root=True, **kwargs
+    )
+    torch.testing.assert_close(unrooted, dist**norm_channels)
+
+    wd_map = wasserstein.wasserstein_distortion(
+        features_a, features_b, log2_sigma, return_wd_map=(16, 16), **kwargs
+    )
+    unrooted_map = wasserstein.wasserstein_distortion(
+        features_a,
+        features_b,
+        log2_sigma,
+        return_wd_map=(16, 16),
+        skip_final_root=True,
+        **kwargs,
+    )
+    torch.testing.assert_close(
+        unrooted_map.mean(dim=(1, 2)), unrooted, rtol=1e-3, atol=0.0
+    )
+    torch.testing.assert_close(
+        unrooted_map,
+        dist[:, None, None] ** (norm_channels - 1) * wd_map,
+        rtol=1e-3,
+        atol=1e-6,
+    )
 
 
 @pytest.mark.parametrize("norm_spatial, norm_channels", NORMS)
@@ -403,7 +453,7 @@ def test_multi_wasserstein_distortion_weights():
 
     Checks
     ------
-    - The result equals the weighted sum of the per-tensor distortions.
+    - The result equals the weighted composite norm of the per-tensor distortions.
     - Unit weights give the same result as no weights.
     - The function raises an error if the number of weights is wrong.
     """
@@ -420,7 +470,8 @@ def test_multi_wasserstein_distortion_weights():
     result = wasserstein.multi_wasserstein_distortion(
         features_a, features_b, log2_sigma, weights=[0.5, 3.0]
     )
-    torch.testing.assert_close(result, 0.5 * parts[0] + 3.0 * parts[1])
+    expected = torch.sqrt(0.5 * parts[0] ** 2 + 3.0 * parts[1] ** 2)
+    torch.testing.assert_close(result, expected)
 
     unweighted = wasserstein.multi_wasserstein_distortion(
         features_a, features_b, log2_sigma
@@ -441,8 +492,8 @@ def test_wasserstein_distortion_channel_weight():
 
     Checks
     ------
-    - A vector weight gives the weighted mean of the per-channel distortions.
-    - A scalar weight scales the distortion.
+    - A vector weight gives the composite norm of the per-channel distortions.
+    - A scalar weight scales the distortion by its q-th root.
     - The function raises an error if the weight has the wrong shape.
     """
     generator = torch.Generator().manual_seed(0)
@@ -463,15 +514,15 @@ def test_wasserstein_distortion_channel_weight():
         features_a, features_b, log2_sigma, weight=weight
     )
     torch.testing.assert_close(
-        result, torch.mean(weight[:, None] * channels, dim=0)
+        result, torch.sqrt(torch.sum(weight[:, None] * channels**2, dim=0))
     )
 
     unweighted = wasserstein.wasserstein_distortion(features_a, features_b, log2_sigma)
-    torch.testing.assert_close(unweighted, torch.mean(channels, dim=0))
+    torch.testing.assert_close(unweighted, torch.sqrt(torch.sum(channels**2, dim=0)))
     result = wasserstein.wasserstein_distortion(
         features_a, features_b, log2_sigma, weight=3.0
     )
-    torch.testing.assert_close(result, 3.0 * unweighted)
+    torch.testing.assert_close(result, torch.sqrt(torch.tensor(3.0)) * unweighted)
 
     for bad_weight in (torch.ones(2), torch.ones(3, 1)):
         with pytest.raises(ValueError):
@@ -498,12 +549,53 @@ def test_multi_wasserstein_distortion_mixed_weights():
     result = wasserstein.multi_wasserstein_distortion(
         features_a, features_b, log2_sigma, weights=[vector, 3.0]
     )
-    torch.testing.assert_close(result, part_0 + 3.0 * part_1)
+    expected = torch.sqrt(part_0**2 + 3.0 * part_1**2)
+    torch.testing.assert_close(result, expected)
 
     with pytest.raises(ValueError):
         wasserstein.multi_wasserstein_distortion(
             features_a, features_b, log2_sigma, weights=[1.0, vector]
         )
+
+
+def test_multi_wasserstein_distortion_skip_final_root():
+    """Verifies that multi_wasserstein_distortion() can skip the final root."""
+    generator = torch.Generator().manual_seed(0)
+    shapes = [(1, 3, 32, 32), (1, 2, 16, 16)]
+    features_a = [torch.rand(s, generator=generator) for s in shapes]
+    features_b = [torch.rand(s, generator=generator) for s in shapes]
+    log2_sigma = 2 * torch.rand(1, 1, 32, 32, generator=generator)
+    weights = [0.5, 3.0]
+
+    dist = wasserstein.multi_wasserstein_distortion(
+        features_a, features_b, log2_sigma, weights=weights
+    )
+    unrooted = wasserstein.multi_wasserstein_distortion(
+        features_a, features_b, log2_sigma, weights=weights, skip_final_root=True
+    )
+    torch.testing.assert_close(unrooted, dist**2)
+
+    wd_map = wasserstein.multi_wasserstein_distortion(
+        features_a,
+        features_b,
+        log2_sigma,
+        weights=weights,
+        return_wd_map=(32, 32),
+    )
+    unrooted_map = wasserstein.multi_wasserstein_distortion(
+        features_a,
+        features_b,
+        log2_sigma,
+        weights=weights,
+        return_wd_map=(32, 32),
+        skip_final_root=True,
+    )
+    torch.testing.assert_close(
+        unrooted_map.mean(dim=(1, 2)), unrooted, rtol=1e-3, atol=0.0
+    )
+    torch.testing.assert_close(
+        unrooted_map, dist[:, None, None] * wd_map, rtol=1e-3, atol=1e-6
+    )
 
 
 def test_multi_wasserstein_sigma_scaling(monkeypatch):
@@ -672,7 +764,7 @@ def test_vgg16_wasserstein_distortion_image_weight():
     )
     torch.testing.assert_close(
         weighted(image_a, image_b, log2_sigma),
-        base(image_a, image_b, log2_sigma) + 2.0 * pixel_dist,
+        base(image_a, image_b, log2_sigma) + 2.0 * pixel_dist**2 / 3.0,
     )
 
 
@@ -686,7 +778,8 @@ def test_wasserstein_distortion_wd_map(size):
     - Their spatial means approximately equal the per-example distortion values.
     - Each map equals the map of the corresponding example computed on its own.
     - They are zero for identical features.
-    - With zero sigma, they are the per-pixel squared error, averaged over channels.
+    - With zero sigma, they are the per-pixel squared error summed over channels, scaled
+      so that their mean is the distortion.
     - The function raises an error if `return_wd_map` is not a spatial shape.
     """
     generator = torch.Generator().manual_seed(0)
@@ -728,9 +821,14 @@ def test_wasserstein_distortion_wd_map(size):
     wd_map = wasserstein.wasserstein_distortion(
         features_a, features_b, torch.zeros_like(log2_sigma), return_wd_map=size
     )
-    torch.testing.assert_close(
-        wd_map, torch.mean(torch.square(features_a - features_b), dim=1)
+    squared_error = torch.square(features_a - features_b)
+    expected = (
+        torch.sum(squared_error, dim=1)
+        / torch.sqrt(torch.sum(torch.mean(squared_error, dim=(2, 3)), dim=1))[
+            :, None, None
+        ]
     )
+    torch.testing.assert_close(wd_map, expected)
 
     with pytest.raises(ValueError):
         wasserstein.wasserstein_distortion(
